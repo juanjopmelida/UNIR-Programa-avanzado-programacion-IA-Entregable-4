@@ -1,0 +1,9 @@
+.git
+.azure
+__pycache__
+.pytest_cache
+*.pyc
+.env
+venv
+.venv
+README.md

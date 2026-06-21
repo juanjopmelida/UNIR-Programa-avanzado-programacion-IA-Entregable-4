@@ -1,0 +1,113 @@
+trigger:
+- main
+
+variables:
+  azureServiceConnection: "SC-AZURE"
+  resourceGroup: "rg-entregable4"
+  location: "westeurope"
+  acrName: "acrentregable4juanjo"
+  imageName: "flask-entregable4"
+  imageTag: "$(Build.BuildId)"
+  aciName: "aci-entregable4"
+  containerPort: "5000"
+  dnsLabel: "flask-entregable4-$(Build.BuildId)"
+
+pool:
+  vmImage: "ubuntu-latest"
+
+stages:
+- stage: Test
+  displayName: "Test"
+  jobs:
+  - job: pytest
+    displayName: "Run pytest"
+    steps:
+    - checkout: self
+
+    - task: UsePythonVersion@0
+      displayName: "Use Python 3.12"
+      inputs:
+        versionSpec: "3.12"
+
+    - script: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+        pytest -q
+      displayName: "Install dependencies and run tests"
+
+- stage: BuildAndPush
+  displayName: "Build & Push"
+  dependsOn: Test
+  jobs:
+  - job: docker
+    displayName: "Build and push Docker image"
+    steps:
+    - checkout: self
+
+    - task: AzureCLI@2
+      displayName: "Build and push image to ACR"
+      inputs:
+        azureSubscription: "$(azureServiceConnection)"
+        scriptType: bash
+        scriptLocation: inlineScript
+        inlineScript: |
+          set -e
+
+          IMAGE="$(acrName).azurecr.io/$(imageName):$(imageTag)"
+          IMAGE_LATEST="$(acrName).azurecr.io/$(imageName):latest"
+
+          az acr login --name $(acrName)
+
+          docker build -t $IMAGE -t $IMAGE_LATEST .
+
+          docker push $IMAGE
+          docker push $IMAGE_LATEST
+
+- stage: Deploy
+  displayName: "Deploy"
+  dependsOn: BuildAndPush
+  jobs:
+  - job: deploy
+    displayName: "Deploy to Azure Container Instances"
+    steps:
+    - task: AzureCLI@2
+      displayName: "Create or update ACI"
+      inputs:
+        azureSubscription: "$(azureServiceConnection)"
+        scriptType: bash
+        scriptLocation: inlineScript
+        inlineScript: |
+          set -e
+
+          IMAGE="$(acrName).azurecr.io/$(imageName):$(imageTag)"
+
+          ACR_USER=$(az acr credential show -n $(acrName) --query "username" -o tsv)
+          ACR_PASS=$(az acr credential show -n $(acrName) --query "passwords[0].value" -o tsv)
+
+          az container delete \
+            --resource-group $(resourceGroup) \
+            --name $(aciName) \
+            --yes || true
+
+          az container create \
+            --resource-group $(resourceGroup) \
+            --name $(aciName) \
+            --location $(location) \
+            --os-type Linux \
+            --image $IMAGE \
+            --cpu 1 \
+            --memory 1.5 \
+            --registry-login-server "$(acrName).azurecr.io" \
+            --registry-username "$ACR_USER" \
+            --registry-password "$ACR_PASS" \
+            --dns-name-label "$(dnsLabel)" \
+            --ports $(containerPort)
+
+          FQDN=$(az container show \
+            --resource-group $(resourceGroup) \
+            --name $(aciName) \
+            --query "ipAddress.fqdn" \
+            -o tsv)
+
+          echo "Application URL:"
+          echo "http://$FQDN:$(containerPort)"
